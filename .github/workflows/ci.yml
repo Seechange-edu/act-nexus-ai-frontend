@@ -152,6 +152,12 @@ jobs:
           key: ${{ secrets.REMOTE_SSH_KEY }}
           envs: IMAGE_URI,ECR_TOKEN,ECR_REGISTRY
           script: |
+            # Use the same host/account lock in both Nexus ACT workflows and all cleanup steps.
+            exec 9>>"$HOME/.seechange-docker-deploy.lock" || exit 1
+            echo "Waiting for Docker deploy lock (up to 180s)"
+            flock -w 180 9 || { echo "Could not acquire Docker deploy lock"; exit 1; }
+            echo "Acquired Docker deploy lock"
+
             # Login to AWS ECR using temporary token from GitHub Actions
             echo ${ECR_TOKEN} | docker login --username AWS --password-stdin ${ECR_REGISTRY}
             docker pull "$IMAGE_URI" || exit 1
@@ -275,7 +281,19 @@ jobs:
           key: ${{ secrets.REMOTE_SSH_KEY }}
           # A mutable tag such as :dev takes its name off the previous image on
           # every pull, leaving layers the sweep below never looks at.
-          script: docker image prune --force
+          script: |
+            exec 9>>"$HOME/.seechange-docker-deploy.lock" || exit 1
+            flock -n -E 75 9 || {
+              lock_status=$?
+              if [ "$lock_status" -eq 75 ]; then
+                echo "Skip image cleanup: Docker deploy lock is busy"
+                exit 0
+              fi
+              echo "Could not acquire Docker deploy lock for image cleanup"
+              exit "$lock_status"
+            }
+            echo "Acquired Docker deploy lock for image cleanup"
+            docker image prune --force
 
       - name: Prune old semver Docker images
         continue-on-error: true
@@ -292,6 +310,18 @@ jobs:
           key: ${{ secrets.REMOTE_SSH_KEY }}
           envs: ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG,ACTIVE,COMPONENT
           script: |
+            exec 9>>"$HOME/.seechange-docker-deploy.lock" || exit 1
+            flock -n -E 75 9 || {
+              lock_status=$?
+              if [ "$lock_status" -eq 75 ]; then
+                echo "Skip image cleanup: Docker deploy lock is busy"
+                exit 0
+              fi
+              echo "Could not acquire Docker deploy lock for image cleanup"
+              exit "$lock_status"
+            }
+            echo "Acquired Docker deploy lock for image cleanup"
+
             IMAGE_PREFIX="${ECR_REGISTRY}/${ECR_REPOSITORY}/${ACTIVE}"
             CURRENT="${IMAGE_TAG}"   # e.g. frontendv1.0.0
 
