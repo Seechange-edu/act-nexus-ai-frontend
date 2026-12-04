@@ -1,5 +1,7 @@
 name: Build and Push Docker Image
 
+run-name: Nexus AI frontend deploy · ${{ github.event.release.tag_name }}
+
 on:
   release:
     types: [published]
@@ -26,6 +28,9 @@ jobs:
       commit_message: ${{ steps.relinfo.outputs.commit_message }}
       commit_url: ${{ steps.relinfo.outputs.commit_url }}
       release_notes: ${{ steps.relinfo.outputs.release_notes }}
+      deploy_phase: ${{ steps.deploy-result.outputs.phase }}
+      probe_outcome: ${{ steps.deploy-result.outputs.probe }}
+      deploy_elapsed: ${{ steps.deploy-result.outputs.elapsed }}
 
     steps:
       - name: get tag info
@@ -141,48 +146,268 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
 
       - name: SSH and deploy frontend
-        uses: appleboy/ssh-action@v1.2.0
+        id: ssh-deploy
+        uses: appleboy/ssh-action@v1.2.5
         env:
           IMAGE_URI: ${{ env.IMAGE_URI }}
           ECR_TOKEN: ${{ steps.ecr-login-token.outputs.token }}
           ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
+          OUT_PORT: ${{ env.OUT_PORT }}
+          PORT: ${{ env.PORT }}
+          CONTAINER_NAME: nexus-ai-frontend-${{ env.ACTIVE }}
         with:
           host: ${{ env.REMOTE_HOST }}
           username: ${{ vars.REMOTE_USER }}
           key: ${{ secrets.REMOTE_SSH_KEY }}
-          envs: IMAGE_URI,ECR_TOKEN,ECR_REGISTRY
+          envs: IMAGE_URI,ECR_TOKEN,ECR_REGISTRY,OUT_PORT,PORT,CONTAINER_NAME
+          command_timeout: 10m
+          capture_stdout: true
           script: |
-            # Use the same host/account lock in both Nexus ACT workflows and all cleanup steps.
-            exec 9>>"$HOME/.seechange-docker-deploy.lock" || exit 1
+            bash -s <<'NEXUS_DEPLOY'
+            set -u -o pipefail
+            started=$SECONDS
+
+            # Report handled deployment outcomes on stdout. The next Actions step
+            # fails the job unless this SSH result contains a single valid ready record.
+            finish() {
+              printf 'NEXUS_DEPLOY_RESULT %s %s %d\n' "$1" "$2" "$((SECONDS - started))"
+              exit 0
+            }
+
+            for tool in docker flock curl python3 timeout mktemp rm rmdir; do
+              command -v "$tool" >/dev/null ||
+                finish preflight_failed "missing_$tool"
+            done
+            if [[ ! "$OUT_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( OUT_PORT > 65535 )); then
+              finish preflight_failed invalid_host_port
+            fi
+            probe_dir=$(mktemp -d) || finish preflight_failed temp_directory_failed
+            trap 'rm -f -- "$probe_dir/health.json" "$probe_dir/index.html"; rmdir -- "$probe_dir"' EXIT
+            origin="http://127.0.0.1:$OUT_PORT"
+
+            # Keep the same host/account lock as deployment and cleanup in both repos.
+            exec 9>>"$HOME/.seechange-docker-deploy.lock" || finish lock_failed lock_file
             echo "Waiting for Docker deploy lock (up to 180s)"
-            flock -w 180 9 || { echo "Could not acquire Docker deploy lock"; exit 1; }
-            echo "Acquired Docker deploy lock"
+            flock -w 180 9 || finish lock_failed lock_timeout
 
-            # Login to AWS ECR using temporary token from GitHub Actions
-            echo ${ECR_TOKEN} | docker login --username AWS --password-stdin ${ECR_REGISTRY}
-            docker pull "$IMAGE_URI" || exit 1
+            # A failed pull must not disturb the old container.
+            printf '%s\n' "$ECR_TOKEN" |
+              docker login --username AWS --password-stdin "$ECR_REGISTRY" ||
+              finish pull_failed ecr_login
+            docker pull "$IMAGE_URI" || finish pull_failed image_pull
+            expected_image=$(docker image inspect --format '{{.Id}}' "$IMAGE_URI") ||
+              finish pull_failed image_inspect
+            [[ -n "$expected_image" ]] || finish pull_failed empty_image_id
 
-            # Make way for the new container
-            if [ "$(docker ps -a -q -f name=nexus-ai-frontend-${{ env.ACTIVE }})" ]; then
-              echo "Stopping and removing existing nexus-ai-frontend-${{ env.ACTIVE }} container..."
-              docker stop nexus-ai-frontend-${{ env.ACTIVE }} || true
-              docker rm -f nexus-ai-frontend-${{ env.ACTIVE }} || true
+            if previous_image=$(docker container inspect --format '{{.Image}}' "$CONTAINER_NAME" 2>/dev/null); then
+              printf 'Replacing %s (previous image %s)\n' "$CONTAINER_NAME" "$previous_image"
+              docker stop "$CONTAINER_NAME" || true
+              docker rm -f "$CONTAINER_NAME" || finish container_start_failed remove_previous
             fi
 
-            echo "Starting frontend container..."
-            docker run -d \
-              --name nexus-ai-frontend-${{ env.ACTIVE }} \
-              -p ${{ env.OUT_PORT }}:${{ env.PORT }} \
+            echo "Starting $CONTAINER_NAME using $expected_image"
+            container_id=$(docker run -d \
+              --name "$CONTAINER_NAME" \
+              -p "$OUT_PORT:$PORT" \
               --restart unless-stopped \
-              $IMAGE_URI
+              "$expected_image") || finish container_start_failed docker_run
 
-            # Clean up unused images
-            # Image pruning moved to the prune-images job, which never fails the
-            # run: a prune already running on the host would fail this script and
-            # mark a deploy that actually succeeded as red.
-            # Disabled: the old container is already removed by name above, and pruning here would delete
-            # a container that crashed on startup, taking its logs with it.
-            # docker container prune --force
+            deadline=$((SECONDS + 30))
+            [[ -n "$container_id" ]] || finish container_start_failed empty_container_id
+            echo "Waiting for $container_id on the published host port"
+
+            # Each request uses at most three seconds and never exceeds the time left.
+            request_budget() {
+              request_seconds=$((deadline - SECONDS))
+              (( request_seconds > 0 )) || return 1
+              if (( request_seconds > 3 )); then request_seconds=3; fi
+            }
+
+            fetch() {
+              local probe_name=$1 output=$2 url=$3
+              shift 3
+              # Do not overwrite an observed failure when no request can start.
+              request_budget || return 1
+              if ! response=$(curl -q --noproxy '*' --globoff --silent \
+                --connect-timeout "$request_seconds" --max-time "$request_seconds" \
+                --output "$output" --write-out '%{http_code}|%{content_type}|%{size_download}' \
+                "$@" "$url"); then
+                last_probe="${probe_name}_request_failed"
+                return 1
+              fi
+            }
+
+            inspect_container() {
+              request_budget || return 1
+              container_info=$(timeout "${request_seconds}s" docker container inspect \
+                --format '{{.Image}}|{{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}}' \
+                "$container_id" 2>/dev/null) || return 1
+              IFS='|' read -r actual_image state restart_count started_at <<< "$container_info"
+            }
+
+            probe_http() {
+              local page="$probe_dir/index.html" asset_url http_status media_type size
+              fetch index "$page" "$origin/" --max-filesize 1048576 || return 1
+              IFS='|' read -r http_status media_type size <<< "$response"
+              if [[ "$http_status" != 200 ]]; then
+                last_probe=index_http_"$http_status"
+                return 1
+              fi
+              if [[ "${media_type%%;*}" != text/html ]]; then
+                last_probe=invalid_index_type
+                return 1
+              fi
+              if ! asset_url=$(python3 - "$page" "$origin/" 2>/dev/null <<'PY'
+            from html.parser import HTMLParser
+            import sys
+            from urllib.parse import urljoin, urlsplit
+
+
+            class AppShell(HTMLParser):
+                has_root = False
+
+                def __init__(self):
+                    super().__init__()
+                    self.modules = []
+
+                def handle_starttag(self, tag, attributes):
+                    attrs = dict(attributes)
+                    if tag == "div" and attrs.get("id") == "root":
+                        self.has_root = True
+                    if tag == "script" and attrs.get("type") == "module" and attrs.get("src"):
+                        self.modules.append(attrs["src"])
+
+
+            shell = AppShell()
+            with open(sys.argv[1], encoding="utf-8") as page:
+                shell.feed(page.read())
+            shell.close()
+            origin = urlsplit(sys.argv[2])
+            if shell.has_root:
+                for source in shell.modules:
+                    if any(ord(char) <= 32 or ord(char) == 127 for char in source):
+                        continue
+                    asset = urlsplit(urljoin(sys.argv[2], source))
+                    if (asset.scheme, asset.netloc) == (origin.scheme, origin.netloc):
+                        print(asset._replace(fragment="").geturl())
+                        sys.exit(0)
+            sys.exit(1)
+            PY
+              ); then
+                last_probe=missing_app_entry
+                return 1
+              fi
+              fetch asset /dev/null "$asset_url" || return 1
+              IFS='|' read -r http_status media_type size <<< "$response"
+              if [[ "$http_status" != 200 ]]; then
+                last_probe=asset_http_"$http_status"
+                return 1
+              fi
+              case "${media_type%%;*}" in
+                text/javascript|application/javascript|text/ecmascript|application/ecmascript) ;;
+                *) last_probe=invalid_asset_type; return 1 ;;
+              esac
+              if [[ ! "$size" =~ ^[1-9][0-9]*$ ]]; then
+                last_probe=empty_asset
+                return 1
+              fi
+            }
+
+            streak=0
+            last_success_instance=''
+            last_probe=not_checked
+            while (( SECONDS < deadline )); do
+              if ! inspect_container; then
+                (( SECONDS < deadline )) || break
+                finish readiness_failed container_inspect_failed
+              fi
+              if [[ "$actual_image" != "$expected_image" ]]; then
+                finish readiness_failed wrong_image
+              fi
+
+              case "$state" in
+                running)
+                  instance="$restart_count|$started_at"
+                  if probe_http; then
+                    if ! inspect_container; then
+                      (( SECONDS < deadline )) || break
+                      finish readiness_failed container_inspect_failed
+                    fi
+                    if [[ "$actual_image" != "$expected_image" ]]; then
+                      finish readiness_failed wrong_image
+                    fi
+                    if [[ "$state" == running && "$instance" == "$restart_count|$started_at" ]]; then
+                      if [[ "$instance" != "$last_success_instance" ]]; then streak=0; fi
+                      last_success_instance=$instance
+                      last_probe=http_healthy
+                      streak=$((streak + 1))
+                      if (( streak >= 2 && SECONDS < deadline )); then
+                        finish ready "$last_probe"
+                      fi
+                    else
+                      last_probe=container_changed
+                      streak=0
+                    fi
+                  else
+                    streak=0
+                  fi
+                  ;;
+                created|restarting)
+                  last_probe="container_$state"
+                  streak=0
+                  ;;
+                exited|dead|removing|paused)
+                  printf 'Container %s state=%s restarts=%s\n' "$container_id" "$state" "$restart_count"
+                  finish readiness_failed "container_$state"
+                  ;;
+                *) finish readiness_failed unexpected_container_state ;;
+              esac
+
+              printf 'Readiness state=%s restarts=%s probe=%s consecutive=%s/2\n' \
+                "$state" "$restart_count" "$last_probe" "$streak"
+              request_budget || break
+              sleep "$request_seconds"
+            done
+            if [[ "$last_probe" == http_healthy ]]; then
+              last_probe=stability_window_incomplete
+            fi
+            finish readiness_failed "$last_probe"
+            NEXUS_DEPLOY
+
+      - name: Require successful deployment health check
+        id: deploy-result
+        if: ${{ !cancelled() && steps.ssh-deploy.outcome != 'skipped' }}
+        env:
+          SSH_OUTCOME: ${{ steps.ssh-deploy.outcome }}
+          SSH_OUTPUT: ${{ steps.ssh-deploy.outputs.stdout }}
+        run: |
+          phase=ssh_failed
+          probe=not_checked
+          elapsed=
+          if [[ "$SSH_OUTCOME" == success ]]; then
+            phase=missing_or_invalid_result
+            mapfile -t records < <(printf '%s\n' "$SSH_OUTPUT" | tr -d '\r' | grep '^NEXUS_DEPLOY_RESULT ')
+            pattern='^NEXUS_DEPLOY_RESULT (ready|preflight_failed|lock_failed|pull_failed|container_start_failed|readiness_failed) ([a-z0-9_]+) ([0-9]+)$'
+            if (( ${#records[@]} == 1 )) && [[ "${records[0]}" =~ $pattern ]]; then
+              phase=${BASH_REMATCH[1]}
+              probe=${BASH_REMATCH[2]}
+              elapsed=${BASH_REMATCH[3]}
+            fi
+            if [[ "$phase" == ready && "$probe" != http_healthy ]]; then
+              phase=missing_or_invalid_result
+            fi
+          fi
+
+          {
+            echo "phase=$phase"
+            echo "probe=$probe"
+            echo "elapsed=$elapsed"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$phase" != ready ]]; then
+            echo "::error::❌ Deploy failed — health gate not passed ($phase, last probe: $probe)."
+            exit 1
+          fi
+          echo "✅ Deploy succeeded — the new container passed the health gate."
 
   # User-facing notes for a prod release that just deployed, written into
   # the source repository's (private) release, below the GitHub notes. Only
@@ -377,6 +602,9 @@ jobs:
         env:
           WEBHOOK: ${{ needs.action_trigger.outputs.teams_webhook }}
           STATUS: ${{ needs.action_trigger.result }}
+          DEPLOY_PHASE: ${{ needs.action_trigger.outputs.deploy_phase }}
+          PROBE_OUTCOME: ${{ needs.action_trigger.outputs.probe_outcome }}
+          DEPLOY_ELAPSED: ${{ needs.action_trigger.outputs.deploy_elapsed }}
           REPOSITORY: ${{ github.repository }}
           SOURCE_REPO: ${{ needs.action_trigger.outputs.source_repo }}
           ENVIRONMENT: ${{ needs.action_trigger.outputs.active }}
@@ -394,6 +622,9 @@ jobs:
           # The Teams Workflows webhook renders attachments[0].content verbatim.
           jq -n \
             --arg status "$STATUS" \
+            --arg phase "$DEPLOY_PHASE" \
+            --arg probe "$PROBE_OUTCOME" \
+            --arg elapsed "$DEPLOY_ELAPSED" \
             --arg source_repo "$SOURCE_REPO" \
             --arg environment "$ENVIRONMENT" \
             --arg tag "$TAG" \
@@ -422,7 +653,7 @@ jobs:
                       items: [
                         {
                           type: "TextBlock",
-                          text: (if $status == "success" then "✅ Deploy succeeded" else "❌ Deploy failed" end),
+                          text: (if $status == "success" then "✅ Deploy succeeded · health check passed" elif $phase == "readiness_failed" then "❌ Deploy failed · service not ready" else "❌ Deploy failed" end),
                           weight: "Bolder",
                           size: "Medium",
                           wrap: true
@@ -438,7 +669,7 @@ jobs:
                     },
                     {
                       type: "FactSet",
-                      facts: [
+                      facts: ([
                         { title: "Environment", value: $environment },
                         { title: "Tag / Branch", value: $tag },
                         { title: "Commit", value: ("[" + $commit_short + "](" + $commit_url + ")") },
@@ -446,6 +677,9 @@ jobs:
                         { title: "Triggered by", value: ($actor + " (" + $event + ")") },
                         { title: "Result", value: $status }
                       ]
+                      + (if $phase == "" then [] else [{ title: "Deploy phase", value: $phase }] end)
+                      + (if $probe == "" then [] else [{ title: "Last probe", value: $probe }] end)
+                      + (if $elapsed == "" then [] else [{ title: "Remote elapsed", value: ($elapsed + "s") }] end))
                     },
                     { type: "TextBlock", text: "**Release notes**", wrap: true, spacing: "Medium" },
                     {
