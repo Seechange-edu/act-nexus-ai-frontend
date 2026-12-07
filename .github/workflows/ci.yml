@@ -205,12 +205,12 @@ jobs:
               docker rm -f "$CONTAINER_NAME" || finish container_start_failed remove_previous
             fi
 
-            echo "Starting $CONTAINER_NAME using $expected_image"
+            echo "Starting $CONTAINER_NAME using $IMAGE_URI (expected image $expected_image)"
             container_id=$(docker run -d \
               --name "$CONTAINER_NAME" \
               -p "$OUT_PORT:$PORT" \
               --restart unless-stopped \
-              "$expected_image") || finish container_start_failed docker_run
+              "$IMAGE_URI") || finish container_start_failed docker_run
 
             deadline=$((SECONDS + 30))
             [[ -n "$container_id" ]] || finish container_start_failed empty_container_id
@@ -240,9 +240,9 @@ jobs:
             inspect_container() {
               request_budget || return 1
               container_info=$(timeout "${request_seconds}s" docker container inspect \
-                --format '{{.Image}}|{{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}}' \
+                --format '{{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}}' \
                 "$container_id" 2>/dev/null) || return 1
-              IFS='|' read -r actual_image state restart_count started_at <<< "$container_info"
+              IFS='|' read -r state restart_count started_at <<< "$container_info"
             }
 
             probe_http() {
@@ -313,6 +313,13 @@ jobs:
               fi
             }
 
+            # A container ID is tied to one image, even if the container restarts.
+            if ! request_budget || ! actual_image=$(timeout "${request_seconds}s" docker container inspect \
+              --format '{{.Image}}' "$container_id" 2>/dev/null); then
+              finish readiness_failed container_inspect_failed
+            fi
+            [[ "$actual_image" == "$expected_image" ]] || finish readiness_failed wrong_image
+
             streak=0
             last_success_instance=''
             last_probe=not_checked
@@ -320,9 +327,6 @@ jobs:
               if ! inspect_container; then
                 (( SECONDS < deadline )) || break
                 finish readiness_failed container_inspect_failed
-              fi
-              if [[ "$actual_image" != "$expected_image" ]]; then
-                finish readiness_failed wrong_image
               fi
 
               case "$state" in
@@ -332,9 +336,6 @@ jobs:
                     if ! inspect_container; then
                       (( SECONDS < deadline )) || break
                       finish readiness_failed container_inspect_failed
-                    fi
-                    if [[ "$actual_image" != "$expected_image" ]]; then
-                      finish readiness_failed wrong_image
                     fi
                     if [[ "$state" == running && "$instance" == "$restart_count|$started_at" ]]; then
                       if [[ "$instance" != "$last_success_instance" ]]; then streak=0; fi
